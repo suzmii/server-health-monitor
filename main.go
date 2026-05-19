@@ -111,19 +111,18 @@ func getCPUUsage() (float64, error) {
 	return load1 / ncpu * 100, nil
 }
 
-// getTopProcs returns the top N processes by memory usage using ps.
-func getTopProcs(n int) (string, error) {
-	cmd := exec.Command("ps", "axo", "pid,comm,%mem,rss", "--sort=-%mem")
+// getTopProcs returns the top N processes sorted by the given ps sort flag.
+func getTopProcs(sortBy string, n int) (string, error) {
+	cmd := exec.Command("ps", "axo", "pid,comm,%cpu,%mem,rss", "--sort=-"+sortBy)
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("running ps: %w", err)
 	}
 
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	// lines[0] is header, lines[1:] are processes
 	var result strings.Builder
-	result.WriteString("PID      COMMAND             %MEM    RSS\n")
-	result.WriteString("-------  ------------------  ------  ------\n")
+	result.WriteString(fmt.Sprintf("%-7s  %-20s  %5s  %5s  %8s\n", "PID", "COMMAND", "%CPU", "%MEM", "RSS"))
+	result.WriteString("-------  --------------------  -----  -----  --------\n")
 
 	count := 0
 	for _, line := range lines[1:] {
@@ -135,14 +134,13 @@ func getTopProcs(n int) (string, error) {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 4 {
+		if len(fields) < 5 {
 			continue
 		}
-		// Format: PID COMMAND %MEM RSS
-		rssKB, _ := strconv.ParseInt(fields[3], 10, 64)
+		rssKB, _ := strconv.ParseInt(fields[4], 10, 64)
 		rssStr := formatBytes(rssKB * 1024)
-		result.WriteString(fmt.Sprintf("%-7s  %-18s  %-6s  %s\n",
-			fields[0], truncateString(fields[1], 18), fields[2], rssStr))
+		result.WriteString(fmt.Sprintf("%-7s  %-20s  %5s  %5s  %8s\n",
+			fields[0], truncateString(fields[1], 20), fields[2], fields[3], rssStr))
 		count++
 	}
 	return result.String(), nil
@@ -169,19 +167,38 @@ func formatBytes(bytes int64) string {
 }
 
 // sendAlert posts a message to the Gotify server.
-func sendAlert(cfg *Config, memUsage, cpuUsage float64, topProcs string, priority int) error {
+func sendAlert(cfg *Config, memUsage, cpuUsage float64, memHigh, cpuHigh bool, priority int) error {
 	url := fmt.Sprintf("%s/message?token=%s", strings.TrimRight(cfg.GotifyURL, "/"), cfg.GotifyToken)
 
-	message := fmt.Sprintf(
-		"**Memory**: %.1f%% (threshold: %.0f%%)\n**CPU Load**: %.1f%% (threshold: %.0f%%)\n\n**Top %d processes by memory:**\n```\n%s```",
-		memUsage, cfg.MemThreshold,
-		cpuUsage, cfg.CPUThreshold,
-		cfg.TopN, topProcs,
-	)
+	var msg strings.Builder
+	msg.WriteString(fmt.Sprintf("Memory: %.1f%% (threshold: %.0f%%)\n", memUsage, cfg.MemThreshold))
+	msg.WriteString(fmt.Sprintf("CPU Load: %.1f%% (threshold: %.0f%%)\n", cpuUsage, cfg.CPUThreshold))
+
+	if memHigh {
+		procs, err := getTopProcs("%mem", cfg.TopN)
+		if err == nil {
+			msg.WriteString(fmt.Sprintf("\nTop %d processes by memory:\n%s", cfg.TopN, procs))
+		}
+	}
+	if cpuHigh {
+		procs, err := getTopProcs("%cpu", cfg.TopN)
+		if err == nil {
+			msg.WriteString(fmt.Sprintf("\nTop %d processes by CPU:\n%s", cfg.TopN, procs))
+		}
+	}
+
+	title := "Server Health Alert"
+	if memHigh && cpuHigh {
+		title = "Server Health Alert - Memory + CPU"
+	} else if memHigh {
+		title = "Server Health Alert - High Memory"
+	} else if cpuHigh {
+		title = "Server Health Alert - High CPU"
+	}
 
 	body := map[string]interface{}{
-		"title":    "Server Health Alert",
-		"message":  message,
+		"title":    title,
+		"message":  msg.String(),
 		"priority": priority,
 	}
 
@@ -230,7 +247,9 @@ func main() {
 			return
 		}
 
-		alerting := memUsage >= cfg.MemThreshold || cpuUsage >= cfg.CPUThreshold
+		memHigh := memUsage >= cfg.MemThreshold
+		cpuHigh := cpuUsage >= cfg.CPUThreshold
+		alerting := memHigh || cpuHigh
 
 		log.Printf("mem=%.1f%% cpu=%.1f%% alerting=%v", memUsage, cpuUsage, alerting)
 
@@ -238,18 +257,12 @@ func main() {
 			inAlert = true
 			log.Printf("ALERT TRIGGERED: mem=%.1f%% cpu=%.1f%%", memUsage, cpuUsage)
 
-			topProcs, err := getTopProcs(cfg.TopN)
-			if err != nil {
-				log.Printf("ERROR getting top processes: %v", err)
-				topProcs = "(failed to get process list)"
-			}
-
 			priority := 5
 			if memUsage >= cfg.MemThreshold+5 || cpuUsage >= cfg.CPUThreshold+5 {
 				priority = 8
 			}
 
-			if err := sendAlert(cfg, memUsage, cpuUsage, topProcs, priority); err != nil {
+			if err := sendAlert(cfg, memUsage, cpuUsage, memHigh, cpuHigh, priority); err != nil {
 				log.Printf("ERROR sending alert: %v", err)
 			} else {
 				log.Printf("Alert sent to Gotify (priority=%d)", priority)
