@@ -1,0 +1,26 @@
+[Unit]
+Description=Server Health Monitor
+Documentation=https://github.com/suzmii/server-health-monitor
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/server-health-monitor
+Environment="GOTIFY_URL=http://localhost"
+Environment="GOTIFY_TOKEN=your-token-here"
+Environment="CHECK_INTERVAL=30"
+Environment="MEM_THRESHOLD=90"
+Environment="CPU_THRESHOLD=80"
+Environment="TOP_N=10"
+Restart=always
+RestartSec=10
+
+# Security hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/log
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
